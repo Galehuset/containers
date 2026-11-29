@@ -4,9 +4,9 @@
 FROM alpine:3.24 AS build
 
 # renovate: datasource=github-tags depName=rakshasa/libtorrent
-ARG LIBTORRENT_VERSION=v0.16.28
+ARG LIBTORRENT_VERSION=v0.16.29
 # renovate: datasource=github-tags depName=rakshasa/rtorrent
-ARG VERSION=v0.16.28
+ARG VERSION=v0.16.29
 
 RUN apk add --no-cache \
       build-base autoconf automake libtool pkgconf git linux-headers \
