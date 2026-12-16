@@ -12,13 +12,17 @@ endpoint and, between a HIGH and a LOW watermark, deletes in two stages:
 2. **Library items** from Maintainerr collections whose title starts with
    `COLLECTION_PREFIX` (default `Prune:`). The rule groups decide what may go;
    the pruner ranks by last activity (later of date added and last played in
-   Tautulli), oldest first, announces each item, and deletes it through
-   Maintainerr after `GRACE_HOURS` if it's still a candidate. Maintainerr's
-   Postpone delays an item by that many days; Reset restarts its notice period.
+   Tautulli), oldest first. Selected items are announced in a daily report at
+   `REPORT_TIME` and deleted through Maintainerr `GRACE_HOURS` after the first
+   report that listed them, if they're still needed then. An item that stops
+   being needed for a while keeps its notice period. Maintainerr's Postpone
+   delays an item by that many days; Reset restarts its notice period.
 
 CephFS frees deleted files in the background, so bytes deleted in the last
 `PENDING_HOURS` count as freed. Notices go to stdout and, if a webhook is
-mounted, to Discord (the same message at most once a day). `DRY_RUN=true`
+mounted, to Discord: the daily report (only when something is scheduled),
+plus deletions, start/stop and Postpone/Reset right away (the same message at
+most once a day). `DRY_RUN=true`
 (the default) only logs. Stdlib-only Python; state in `/state/state.json`.
 
 ## Settings
@@ -42,6 +46,7 @@ mounted, to Discord (the same message at most once a day). `DRY_RUN=true`
 | `LIBRARY_DIRS` | required | Library roots; items outside them are skipped |
 | `TAUTULLI_URL` | required | Tautulli base URL incl. HTTP root |
 | `GRACE_HOURS` | `72` | Notice before a library item is deleted |
+| `REPORT_TIME` | `12:00` | Daily report of scheduled deletions, local time (set `TZ`) |
 
 Secrets are files (override the paths with `*_FILE` variables):
 `/run/secrets/flood_password`, `tautulli_api_key`, `radarr_api_key`,

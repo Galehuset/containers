@@ -18,8 +18,8 @@ Every INTERVAL seconds:
   5. Stage 2 (library): items in Maintainerr collections whose title starts
      with COLLECTION_PREFIX (the rule groups pick what's eligible). Ranked by
      last activity = max(added, last played) from Tautulli, oldest first.
-     An item is announced first and only deleted once it has stayed selected
-     for GRACE_HOURS. Deletion goes through Maintainerr (POST
+     Selected items are announced in a daily report at REPORT_TIME and only
+     deleted GRACE_HOURS after the report that first listed them. Deletion goes through Maintainerr (POST
      /api/collections/media/handle), which runs the collection's *arr action.
      Their torrents become orphans and are removed by stage 1 later, under the
      same folder and age rules.
@@ -80,6 +80,7 @@ CFG = dict(
     tautulli_url=(env("TAUTULLI_URL") or "").rstrip("/"),
     tautulli_key_file=env("TAUTULLI_API_KEY_FILE", "/run/secrets/tautulli_api_key"),
     grace_hours=env("GRACE_HOURS", 72, float),
+    report_time=env("REPORT_TIME", "12:00"),  # local time (TZ) of the daily report
     discord_webhook_file=env("DISCORD_WEBHOOK_FILE", "/run/secrets/discord_webhook"),
 )
 
@@ -135,7 +136,7 @@ def save_state(st):
 NOTIFIED = {}  # message hash -> ts, persisted in state; set by main()
 
 
-def notify(msg):
+def notify(msg, dedupe=True):
     """Log, and post to Discord unless the same message went out in the last
     24 h (the dry-run loop would otherwise repeat itself every tick)."""
     log.info("%s", msg)
@@ -146,7 +147,7 @@ def notify(msg):
     for k in [k for k, ts in NOTIFIED.items() if now - ts > 86400]:
         del NOTIFIED[k]
     key = hashlib.sha256(msg.encode()).hexdigest()[:16]
-    if key in NOTIFIED:
+    if dedupe and key in NOTIFIED:
         return
     text = ("[dry-run] " if CFG["dry_run"] else "") + msg
     chunks, cur = [], ""
@@ -338,7 +339,7 @@ def library_candidates(st):
                     name = msid
                 if add <= now and now - add < 36 * 3600:
                     st["selected"].pop(key, None)  # reset timer: restart the grace period
-                    notify(f"{name}: deletion timer reset in Maintainerr: new {CFG['grace_hours']:.0f} h notice")
+                    notify(f"{name}: deletion timer reset in Maintainerr: new {CFG['grace_hours']:.0f} h notice from the next daily report")
                 else:
                     postponed[key] = now + (add - prev)
                     notify(f"{name}: postponed in Maintainerr until {time.strftime('%Y-%m-%d', time.localtime(postponed[key]))}")
@@ -404,8 +405,24 @@ def handle_in_maintainerr(collection_id, msid):
 
 # ---------------------------------------------------------------- main loop
 
+def report_due(st, now):
+    """True once per day, on the first tick at or after REPORT_TIME (local)."""
+    h, m = (int(x) for x in CFG["report_time"].split(":"))
+    t = time.localtime(now)
+    target = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, h, m, 0, 0, 0, -1))
+    if now < target:
+        target = time.mktime((t.tm_year, t.tm_mon, t.tm_mday - 1, h, m, 0, 0, 0, -1))
+    return st.get("last_report", 0) < target
+
+
 def tick(st):
     now = time.time()
+    # Library items are only announced in the daily report. Mark it done even if
+    # this tick doesn't get to stage 2 (nothing to prune right now): new items
+    # then wait for tomorrow's report instead of going out at a random hour.
+    report = report_due(st, now)
+    if report:
+        st["last_report"] = now
     stored, avail, pct = pool_usage()
     st["deleted"] = [d for d in st["deleted"] if now - d["ts"] < CFG["pending_hours"] * 3600]
     pending = sum(d["bytes"] for d in st["deleted"])
@@ -457,7 +474,11 @@ def tick(st):
     if freed >= budget:
         return
 
-    # Stage 2: library items, with grace period
+    # Stage 2: library items, with grace period.
+    # st["selected"]: key -> ts of the daily report that first listed it (0 =
+    # not reported yet). Items that drop out of the chosen set while still in
+    # a Prune collection keep their entry, so a deficit that wobbles around
+    # doesn't restart their notice period; they're only deleted while chosen.
     cands = library_candidates(st)
     chosen, acc = [], freed
     for last, size, cid, msid, title in cands:
@@ -465,35 +486,50 @@ def tick(st):
             break
         chosen.append((last, size, cid, msid, title))
         acc += size
-    keys = {f"{cid}:{msid}" for _, _, cid, msid, _ in chosen}
-    # drop selections that no longer qualify (watched, excluded, no longer needed)
+    keys = {f"{c[2]}:{c[3]}" for c in cands}
     st["selected"] = {k: v for k, v in st["selected"].items() if k in keys}
-    new = [c for c in chosen if f"{c[2]}:{c[3]}" not in st["selected"]]
-    for c in new:
-        st["selected"][f"{c[2]}:{c[3]}"] = now
-    if new:
-        lines = "\n".join(f"- {t} ({fmt(s)}, last activity {time.strftime('%Y-%m-%d', time.localtime(l))})" for l, s, _, _, t in new)
-        notify(f"leaving in {CFG['grace_hours']:.0f} h unless watched or excluded in Maintainerr:\n{lines}")
+    for c in chosen:
+        st["selected"].setdefault(f"{c[2]}:{c[3]}", 0)
 
-    due = [c for c in chosen if now - st["selected"][f"{c[2]}:{c[3]}"] >= CFG["grace_hours"] * 3600]
-    if not due:
+    grace = CFG["grace_hours"] * 3600
+    due = [c for c in chosen if 0 < st["selected"][f"{c[2]}:{c[3]}"] <= now - grace]
+    if due:
+        lines = "\n".join(f"- {t} ({fmt(s)})" for _, s, _, _, t in due)
+        notify(f"deleting {len(due)} library item(s), {fmt(sum(c[1] for c in due))}:\n{lines}")
+        if not CFG["dry_run"]:
+            done = 0
+            for last, size, cid, msid, title in due:
+                try:
+                    handle_in_maintainerr(cid, msid)
+                    done += size
+                    st["selected"].pop(f"{cid}:{msid}", None)
+                except Exception as e:
+                    log.error("maintainerr handle %s (%s) failed: %s", title, msid, e)
+            if done:
+                st["deleted"].append({"ts": now, "bytes": done, "what": "library"})
+            # The torrents these items were hardlinked to are orphans now; stage 1
+            # removes them on a later tick, under the same TV/Movies + age rules.
+
+    if not report:
         return
-    lines = "\n".join(f"- {t} ({fmt(s)})" for _, s, _, _, t in due)
-    notify(f"deleting {len(due)} library item(s), {fmt(sum(c[1] for c in due))}:\n{lines}")
-    if CFG["dry_run"]:
+    upcoming = []
+    for c in chosen:
+        k = f"{c[2]}:{c[3]}"
+        if k not in st["selected"]:
+            continue  # deleted above
+        new = not st["selected"][k]
+        if new:
+            st["selected"][k] = now
+        upcoming.append((st["selected"][k] + grace, new, c))
+    if not upcoming:
         return
-    done = 0
-    for last, size, cid, msid, title in due:
-        try:
-            handle_in_maintainerr(cid, msid)
-            done += size
-            st["selected"].pop(f"{cid}:{msid}", None)
-        except Exception as e:
-            log.error("maintainerr handle %s (%s) failed: %s", title, msid, e)
-    if done:
-        st["deleted"].append({"ts": now, "bytes": done, "what": "library"})
-    # The torrents these items were hardlinked to are orphans now; stage 1
-    # removes them on a later tick, under the same TV/Movies + age rules.
+    upcoming.sort(key=lambda u: (u[0], u[2][0]))
+    lines = "\n".join(
+        f"- {t} ({fmt(s)}, last activity {time.strftime('%Y-%m-%d', time.localtime(l))}): "
+        f"{time.strftime('%a %d %b %H:%M', time.localtime(when))}{' (new)' if new else ''}"
+        for when, new, (l, s, _, _, t) in upcoming)
+    notify(f"{CFG['pool']} at {pct * 100:.1f}%, {fmt(sum(u[2][1] for u in upcoming))} scheduled for deletion "
+           f"unless watched or excluded in Maintainerr:\n{lines}", dedupe=False)
 
 
 def main():
