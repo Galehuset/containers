@@ -479,7 +479,13 @@ def cmd_run():
     m, ok = [("last_run_timestamp_seconds", {}, started)], False
     k = lambda *a, **kw: kubectl("-n", ns, *a, **kw)
 
+    upload_sel = f"app.kubernetes.io/name={template}"
+
     def cleanup():
+        # A finished upload pod still counts as using the clone, so the PVC
+        # stays Terminating until the Job and its pod are gone.
+        k("delete", "jobs", "-l", upload_sel, "--ignore-not-found", "--cascade=foreground",
+          "--wait=true", "--timeout=5m", check=False)
         k("delete", "pvc", clone, "--ignore-not-found", "--wait=true", "--timeout=5m", check=False)
         k("delete", "volumesnapshot", snap, "--ignore-not-found", "--wait=true", "--timeout=5m", check=False)
 
@@ -516,6 +522,9 @@ def cmd_run():
             return None
         result = wait_for(f"job {job}", job_done, upload_timeout, interval=30)
         log(f"upload job {job}: {result}")
+        # Keep the upload log in this Job's log: cleanup deletes the upload pod.
+        sys.stdout.write(k("logs", f"job/{job}", "--tail=-1", check=False))
+        sys.stdout.flush()
         ok = result == "Complete"
     except Exception as e:
         log(f"FAILED: {e}")
