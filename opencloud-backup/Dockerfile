@@ -1,6 +1,6 @@
 # opencloud-backup: encrypted offsite backup of OpenCloud (decomposeds3) to
 # Backblaze B2 with integrity checks and Pushgateway metrics. See README.md.
-FROM alpine:3.23
+FROM alpine:3.24
 
 # Image version (also tagged :VERSION by CI); bump when backup.py changes.
 ARG VERSION=1.0.0
