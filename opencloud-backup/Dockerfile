@@ -3,7 +3,7 @@
 FROM alpine:3.25
 
 # Image version (also tagged :VERSION by CI); bump when backup.py changes.
-ARG VERSION=1.0.0
+ARG VERSION=1.0.1
 
 RUN apk add --no-cache python3 py3-msgpack rclone kubectl zstd tar ca-certificates tzdata
 
