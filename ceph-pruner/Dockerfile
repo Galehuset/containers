@@ -2,7 +2,7 @@
 # by removing orphaned torrents through Flood and then the oldest/least-watched
 # items from Maintainerr collections titled "Prune: ...". Stdlib-only Python.
 # See README.md for the rules, settings and secrets.
-FROM python:3.13-alpine
+FROM python:3.15-alpine
 
 COPY pruner.py /app/pruner.py
 
